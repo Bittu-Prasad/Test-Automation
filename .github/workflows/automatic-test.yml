@@ -1,0 +1,237 @@
+
+name: Deploy CloudFormation Stacks with Change Set
+
+on:
+  # push:
+  #   branches: [master, feat/**]
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [master, feat/**]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ROLE_NAME: Cloudformation-deploy-role
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_changes: ${{ steps.set-matrix.outputs.has_changes }}
+      account_map: ${{ steps.set-matrix.outputs.account_map }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set changed folders and account mapping
+        id: set-matrix
+        run: |
+          set -eux
+
+          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master || true
+          base_ref=$(git merge-base origin/master HEAD || echo "")
+          if [ -z "$base_ref" ]; then
+            echo "Fallback to HEAD^"
+            base_ref=HEAD^
+          fi
+
+          echo "Diffing from $base_ref to HEAD"
+          git diff --name-only "$base_ref" HEAD > changed_files.txt || true
+
+          echo "Changed files:"
+          cat changed_files.txt
+
+          folders=("navient-test" "navient-dev" "navient-dms-prd" "navient-dms-test" "navient-infra-network" "navient-infra-shared-services" "navient-management-account" "navient-mft-prd" "navient-mft-test" "navient-prod")
+          includes=()
+
+          for folder in "${folders[@]}"; do
+            if grep -q "^$folder/.*\.ya\?ml$" changed_files.txt; then
+              includes+=("{\"folder\":\"$folder\"}")
+            fi
+          done
+
+          if [ ${#includes[@]} -eq 0 ]; then
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            echo 'has_changes=false' >> "$GITHUB_OUTPUT"
+          else
+            includes_json=$(printf ",%s" "${includes[@]}")
+            includes_json="[${includes_json:1}]"
+            echo "matrix={\"include\":$includes_json}" >> "$GITHUB_OUTPUT"
+            echo 'has_changes=true' >> "$GITHUB_OUTPUT"
+          fi
+
+          echo 'account_map={"navient-test":"586794462616","navient-dev":"559050229590","navient-dms-prd":"357820944990","navient-dms-test":"248189906987","navient-infra-network":"976193242293","navient-infra-shared-services":"183631310983","navient-management-account":"209479270957","navient-mft-prd":"251242825134","navient-mft-test":"977098988290","navient-prod":"585768186510"}' >> "$GITHUB_OUTPUT"
+
+  create-change-set:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    name: Create change set for ${{ matrix.folder }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set account ID
+        id: acct
+        run: |
+          folder="${{ matrix.folder }}"
+          account_map='${{ needs.detect-changes.outputs.account_map }}'
+          acct_id=$(echo "$account_map" | jq -r --arg folder "$folder" '.[$folder]')
+          echo "account_id=$acct_id" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: arn:aws:iam::${{ steps.acct.outputs.account_id }}:role/${{ env.ROLE_NAME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create and describe change set
+        id: create-cs
+        run: |
+          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master || true
+          base_ref=$(git merge-base origin/master HEAD || echo "")
+          if [ -z "$base_ref" ]; then
+            base_ref=HEAD^
+          fi
+
+          git diff --name-only "$base_ref" HEAD > changed_files.txt || true
+          grep -E "^${{ matrix.folder }}/.*\.ya?ml$" changed_files.txt > filtered_files.txt || true
+
+          if [[ ! -s filtered_files.txt ]]; then
+            echo "✅ No stacks to process for ${{ matrix.folder }}"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            stack_name=$(basename "$file" | cut -d. -f1)
+            cs_name="cs-${stack_name}-${{ github.run_id }}"
+
+            echo "📦 Creating change set $cs_name for stack $stack_name"
+
+            if aws cloudformation describe-stacks --stack-name "$stack_name" >/dev/null 2>&1; then
+              action="UPDATE"
+            else
+              action="CREATE"
+            fi
+
+            aws cloudformation create-change-set \
+              --stack-name "$stack_name" \
+              --template-body "file://$file" \
+              --change-set-name "$cs_name" \
+              --change-set-type "$action" \
+              --capabilities CAPABILITY_NAMED_IAM
+
+            aws cloudformation wait change-set-create-complete \
+              --stack-name "$stack_name" \
+              --change-set-name "$cs_name"
+
+            aws cloudformation describe-change-set \
+              --stack-name "$stack_name" \
+              --change-set-name "$cs_name" \
+              --query "Changes[*].ResourceChange" \
+              --output table
+          done < filtered_files.txt
+
+  manual-approval:
+    needs: create-change-set
+    if: |
+      needs.detect-changes.outputs.has_changes == 'true' &&
+      (
+        (github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/') || github.head_ref == 'master')) ||
+        (github.event_name == 'push' && (startsWith(github.ref_name, 'feat/') || github.ref_name == 'master'))
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: production-approval
+    steps:
+      - name: Await manual approval
+        run: echo "✅ Change set created. Awaiting manual approval in staging-approval environment."
+
+  deploy:
+    needs: [detect-changes, create-change-set, manual-approval]
+    if: needs.detect-changes.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    name: Deploy stack in ${{ matrix.folder }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set account ID
+        id: acct
+        run: |
+          folder="${{ matrix.folder }}"
+          account_map='${{ needs.detect-changes.outputs.account_map }}'
+          acct_id=$(echo "$account_map" | jq -r --arg folder "$folder" '.[$folder]')
+          echo "account_id=$acct_id" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: arn:aws:iam::${{ steps.acct.outputs.account_id }}:role/${{ env.ROLE_NAME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy stacks
+        run: |
+          git fetch --no-tags --prune --depth=1 origin +refs/heads/master:refs/remotes/origin/master || true
+          base_ref=$(git merge-base origin/master HEAD || echo "")
+          if [ -z "$base_ref" ]; then
+            base_ref=HEAD^
+          fi
+
+          git diff --name-only "$base_ref" HEAD > changed_files.txt || true
+          grep -E "^${{ matrix.folder }}/.*\.ya?ml$" changed_files.txt > filtered_files.txt || true
+
+          if [[ ! -s filtered_files.txt ]]; then
+            echo "✅ No deployable stacks for ${{ matrix.folder }}"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            stack_name=$(basename "$file" | cut -d. -f1)
+            cs_name="cs-${stack_name}-${{ github.run_id }}"
+
+            echo "🚀 Executing change set $cs_name for stack $stack_name"
+
+            aws cloudformation execute-change-set \
+              --stack-name "$stack_name" \
+              --change-set-name "$cs_name"
+
+            echo "⏳ Waiting for $stack_name to finish..."
+
+            while true; do
+              status=$(aws cloudformation describe-stacks \
+                --stack-name "$stack_name" \
+                --query "Stacks[0].StackStatus" \
+                --output text)
+
+              echo "📌 Current status: $status"
+
+              case "$status" in
+                CREATE_COMPLETE|UPDATE_COMPLETE)
+                  echo "✅ Stack $stack_name completed."
+                  break
+                  ;;
+                ROLLBACK_COMPLETE|UPDATE_ROLLBACK_COMPLETE|CREATE_FAILED|ROLLBACK_FAILED|UPDATE_ROLLBACK_FAILED)
+                  echo "❌ Stack $stack_name failed with status: $status"
+                  exit 1
+                  ;;
+                *)
+                  sleep 10
+                  ;;
+              esac
+            done
+          done < filtered_files.txt
